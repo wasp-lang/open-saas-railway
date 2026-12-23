@@ -1,20 +1,35 @@
-import { getCustomer } from "@lemonsqueezy/lemonsqueezy.js";
-import { type PrismaClient } from "@prisma/client";
 import crypto from "crypto";
 import express from "express";
-import { env, HttpError, type MiddlewareConfigFn } from "wasp/server";
-import { type PaymentsWebhook } from "wasp/server/api";
-import { assertUnreachable } from "../../shared/utils";
+import { HttpError } from "wasp/errors";
+import { env, type MiddlewareConfigFn, type PrismaClient } from "wasp/server";
+import type { PaymentsWebhook } from "wasp/server/api";
 import { UnhandledWebhookEventError } from "../errors";
-import { getPaymentProcessorPlanId } from "../paymentProcessorPlans";
-import { PaymentPlanId, paymentPlans, SubscriptionStatus } from "../plans";
+import { findPaymentPlanIdByPaymentProcessorPlanId } from "../paymentProcessorPlans";
+import { getPaymentPlanCreditsAmount } from "../plans";
 import { processWebhookEventOnce } from "../processedWebhookEvent";
-import { updateUserLemonSqueezyPaymentDetails } from "./paymentDetails";
-import {
-  parseWebhookPayload,
-  type OrderData,
-  type SubscriptionData,
-} from "./webhookPayload";
+import { syncUserSubscription } from "../subscription";
+import { recordUserPayment, updateUserPaymentProcessorUserId } from "../user";
+import type {
+  LemonSqueezyOrder,
+  LemonSqueezySubscription,
+  LemonSqueezySubscriptionInvoice,
+} from "./lemonSqueezyTypes";
+import { fetchLemonSqueezySubscriptionState } from "./subscriptionState";
+
+/**
+ * Lemon Squeezy requires the raw request body to verify the webhook signature.
+ */
+export const lemonSqueezyMiddlewareConfigFn: MiddlewareConfigFn = (
+  middlewareConfig,
+) => {
+  middlewareConfig.delete("express.json");
+  middlewareConfig.set(
+    "express.raw",
+    express.raw({ type: "application/json" }),
+  );
+
+  return middlewareConfig;
+};
 
 export const lemonSqueezyWebhook: PaymentsWebhook = async (
   request,
@@ -22,265 +37,223 @@ export const lemonSqueezyWebhook: PaymentsWebhook = async (
   context,
 ) => {
   try {
-    const rawRequestBody = parseRequestBody(request);
+    const event = constructLemonSqueezyEvent(request);
 
-    const { eventName, meta, data } = await parseWebhookPayload(rawRequestBody);
-    const userId = meta.custom_data.user_id;
-    const prismaUserDelegate = context.entities.User;
-
-    switch (eventName) {
-      case "order_created":
-        // Lemon Squeezy doesn't document a stable event id. Real payloads carry
-        // `meta.webhook_id`, but nothing guarantees it stays the same across retries,
-        // so it can't serve as a deduplication key. Orders have their own id, so this
-        // event uses it instead. The subscription events below have no such id, and
-        // they only set absolute values, so processing them more than once is harmless.
-        await processWebhookEventOnce(
-          {
-            paymentProcessorEventId: `${eventName}:${data.id}`,
-            eventType: eventName,
-          },
-          context.entities.ProcessedWebhookEvent,
-          () => handleOrderCreated(data, userId, prismaUserDelegate),
-        );
-        break;
-      case "subscription_created":
-        await handleSubscriptionCreated(data, userId, prismaUserDelegate);
-        break;
-      case "subscription_updated":
-        await handleSubscriptionUpdated(data, userId, prismaUserDelegate);
-        break;
-      case "subscription_cancelled":
-        await handleSubscriptionCancelled(data, userId, prismaUserDelegate);
-        break;
-      case "subscription_expired":
-        await handleSubscriptionExpired(data, userId, prismaUserDelegate);
-        break;
-      default:
-        // If you'd like to handle more events, you can add more cases above.
-        assertUnreachable(eventName);
-    }
-
+    await handleLemonSqueezyEvent(
+      event,
+      context.entities.User,
+      context.entities.ProcessedWebhookEvent,
+    );
     return response.status(200).json({ received: true });
-  } catch (err) {
-    if (err instanceof UnhandledWebhookEventError) {
-      console.error(err.message);
-      return response.status(422).json({ error: err.message });
+  } catch (error) {
+    if (error instanceof UnhandledWebhookEventError) {
+      // In development, it is likely that we will receive events that we are not handling.
+      if (process.env.NODE_ENV === "development") {
+        console.info(
+          "Unhandled Lemon Squeezy webhook event in development: ",
+          error,
+        );
+      } else if (process.env.NODE_ENV === "production") {
+        console.error(
+          "Unhandled Lemon Squeezy webhook event in production: ",
+          error,
+        );
+      }
+
+      // We must return a 200 status code, otherwise Lemon Squeezy will keep retrying the event.
+      return response.status(200).json({ error: error.message });
     }
 
-    console.error("Webhook error:", err);
-    if (err instanceof HttpError) {
-      return response.status(err.statusCode).json({ error: err.message });
+    console.error("Lemon Squeezy webhook error: ", error);
+    if (error instanceof HttpError) {
+      return response.status(error.status).json({ error: error.message });
+    } else if (error instanceof Error) {
+      return response.status(400).json({ error: error.message });
     } else {
       return response
-        .status(400)
-        .json({ error: "Error Processing Lemon Squeezy Webhook Event" });
+        .status(500)
+        .json({ error: "Error processing Lemon Squeezy webhook event" });
     }
   }
 };
 
-function parseRequestBody(request: express.Request): string {
-  const requestBody = request.body.toString("utf8");
+function constructLemonSqueezyEvent(
+  request: express.Request,
+): LemonSqueezyWebhookEvent {
   const signature = request.get("X-Signature");
   if (!signature) {
     throw new HttpError(400, "Lemon Squeezy webhook signature not provided");
   }
 
-  const secret = env.LEMONSQUEEZY_WEBHOOK_SECRET;
-  const hmac = crypto.createHmac("sha256", secret);
-  const digest = Buffer.from(hmac.update(requestBody).digest("hex"), "utf8");
-
-  if (!crypto.timingSafeEqual(Buffer.from(signature, "utf8"), digest)) {
-    throw new HttpError(400, "Invalid signature");
+  const rawBody: Buffer = request.body;
+  if (!isValidLemonSqueezySignature(rawBody, signature)) {
+    throw new HttpError(400, "Invalid Lemon Squeezy webhook signature");
   }
 
-  return requestBody;
+  const { meta, data } = JSON.parse(rawBody.toString("utf8"));
+  return {
+    eventName: meta.event_name,
+    userId: meta.custom_data?.user_id,
+    data,
+  };
 }
 
-export const lemonSqueezyMiddlewareConfigFn: MiddlewareConfigFn = (
-  middlewareConfig,
-) => {
-  // We need to delete the default 'express.json' middleware and replace it with 'express.raw' middleware
-  // because webhook data in the body of the request as raw JSON, not as JSON in the body of the request.
-  middlewareConfig.delete("express.json");
-  middlewareConfig.set(
-    "express.raw",
-    express.raw({ type: "application/json" }),
-  );
-  return middlewareConfig;
-};
+/**
+ * @see https://docs.lemonsqueezy.com/help/webhooks/signing-requests
+ */
+function isValidLemonSqueezySignature(
+  rawBody: Buffer,
+  signature: string,
+): boolean {
+  const expectedSignature = crypto
+    .createHmac("sha256", env.LEMONSQUEEZY_WEBHOOK_SECRET)
+    .update(rawBody)
+    .digest();
+  const actualSignature = Buffer.from(signature, "hex");
 
-// This will fire for one-time payment orders AND subscriptions. But subscriptions will ALSO send a follow-up
-// event of 'subscription_created'. So we use this handler mainly to process one-time, credit-based orders,
-// as well as to save the customer portal URL and customer id for the user.
+  return (
+    actualSignature.length === expectedSignature.length &&
+    crypto.timingSafeEqual(actualSignature, expectedSignature)
+  );
+}
+
+async function handleLemonSqueezyEvent(
+  event: LemonSqueezyWebhookEvent,
+  userDelegate: PrismaClient["user"],
+  processedWebhookEventDelegate: PrismaClient["processedWebhookEvent"],
+): Promise<void> {
+  if (!isHandledLemonSqueezyEvent(event)) {
+    throw new UnhandledWebhookEventError(event.eventName);
+  }
+
+  const customerId = event.data.attributes.customer_id.toString();
+  await linkUserToLemonSqueezyCustomer(event.userId, customerId, userDelegate);
+
+  if (event.eventName === "order_created") {
+    // Payments can't be fetched again, so we record each one once.
+    // Lemon Squeezy sends no stable event id, so we deduplicate by order id.
+    await processWebhookEventOnce(
+      {
+        paymentProcessorEventId: `order_created:${event.data.id}`,
+        eventType: event.eventName,
+      },
+      processedWebhookEventDelegate,
+      () => handleOrderCreated(event.data, customerId, userDelegate),
+    );
+  } else if (event.eventName === "subscription_payment_success") {
+    await recordUserPayment(
+      {
+        paymentProcessorUserId: customerId,
+        datePaid: new Date(event.data.attributes.created_at),
+        numOfCreditsPurchased: 0,
+      },
+      userDelegate,
+    );
+  }
+
+  await syncUserSubscription(
+    customerId,
+    fetchLemonSqueezySubscriptionState,
+    userDelegate,
+  );
+}
+
+function isHandledLemonSqueezyEvent(
+  event: LemonSqueezyWebhookEvent,
+): event is HandledLemonSqueezyEvent {
+  return (HANDLED_LEMON_SQUEEZY_EVENT_NAMES as readonly string[]).includes(
+    event.eventName,
+  );
+}
+
+/**
+ * Every event here triggers `syncUserSubscription`.
+ * Your Lemon Squeezy webhook must send all of them.
+ * See: https://docs.opensaas.sh/guides/deploying/#lemon-squeezy
+ */
+const HANDLED_LEMON_SQUEEZY_EVENT_NAMES = [
+  "order_created",
+  "subscription_payment_success",
+  "subscription_created",
+  "subscription_updated",
+  "subscription_cancelled",
+  "subscription_resumed",
+  "subscription_expired",
+  "subscription_paused",
+  "subscription_unpaused",
+] as const;
+
+type HandledLemonSqueezyEvent =
+  | LemonSqueezyWebhookEvent<"order_created", LemonSqueezyOrder>
+  | LemonSqueezyWebhookEvent<
+      "subscription_payment_success",
+      LemonSqueezySubscriptionInvoice
+    >
+  | LemonSqueezyWebhookEvent<SubscriptionEventName, LemonSqueezySubscription>;
+
+type SubscriptionEventName = Exclude<
+  (typeof HANDLED_LEMON_SQUEEZY_EVENT_NAMES)[number],
+  "order_created" | "subscription_payment_success"
+>;
+
+/**
+ * The Lemon Squeezy SDK has no type for webhook events, so we define it here.
+ * @see https://docs.lemonsqueezy.com/help/webhooks/webhook-requests
+ */
+interface LemonSqueezyWebhookEvent<EventName = string, Data = unknown> {
+  eventName: EventName;
+  // Only present when the checkout was created by the app, see `createLemonSqueezyCheckout`.
+  userId?: string;
+  data: Data;
+}
+
+/**
+ * Handles one-time payments.
+ * Subscription payments are handled by `subscription_payment_success`.
+ */
 async function handleOrderCreated(
-  data: OrderData,
-  userId: string,
-  prismaUserDelegate: PrismaClient["user"],
-) {
-  const { customer_id, status, first_order_item, order_number } =
-    data.attributes;
-  const lemonSqueezyId = customer_id.toString();
-
-  const planId = getPlanIdByVariantId(first_order_item.variant_id.toString());
-  const plan = paymentPlans[planId];
-
-  const lemonSqueezyCustomerPortalUrl = await fetchUserCustomerPortalUrl({
-    lemonSqueezyId,
-  });
-
-  let numOfCreditsPurchased: number | undefined = undefined;
-  let datePaid: Date | undefined = undefined;
-  if (status === "paid" && plan.effect.kind === "credits") {
-    numOfCreditsPurchased = plan.effect.amount;
-    datePaid = new Date();
+  order: LemonSqueezyOrder,
+  customerId: string,
+  userDelegate: PrismaClient["user"],
+): Promise<void> {
+  if (order.attributes.status !== "paid") {
+    return;
   }
 
-  await updateUserLemonSqueezyPaymentDetails(
+  const paymentPlanId = findPaymentPlanIdByPaymentProcessorPlanId(
+    order.attributes.first_order_item.variant_id.toString(),
+  );
+  const numOfCreditsPurchased = paymentPlanId
+    ? getPaymentPlanCreditsAmount(paymentPlanId)
+    : 0;
+  if (numOfCreditsPurchased === 0) {
+    return;
+  }
+
+  await recordUserPayment(
     {
-      lemonSqueezyId,
-      userId,
-      lemonSqueezyCustomerPortalUrl,
+      paymentProcessorUserId: customerId,
+      datePaid: new Date(order.attributes.created_at),
       numOfCreditsPurchased,
-      datePaid,
     },
-    prismaUserDelegate,
+    userDelegate,
   );
-
-  console.log(`Order ${order_number} created for user ${lemonSqueezyId}`);
 }
 
-async function handleSubscriptionCreated(
-  data: SubscriptionData,
-  userId: string,
-  prismaUserDelegate: PrismaClient["user"],
-) {
-  const { customer_id, status, variant_id } = data.attributes;
-  const lemonSqueezyId = customer_id.toString();
-
-  const planId = getPlanIdByVariantId(variant_id.toString());
-
-  if (status === "active") {
-    await updateUserLemonSqueezyPaymentDetails(
-      {
-        lemonSqueezyId,
-        userId,
-        subscriptionPlan: planId,
-        subscriptionStatus: status as SubscriptionStatus,
-        datePaid: new Date(),
-      },
-      prismaUserDelegate,
-    );
-  } else {
-    console.warn(
-      `Unexpected status '${status}' for newly created subscription`,
-    );
+/**
+ * Lemon Squeezy creates the customer during checkout, so we learn the customer id here.
+ */
+async function linkUserToLemonSqueezyCustomer(
+  userId: string | undefined,
+  customerId: string,
+  userDelegate: PrismaClient["user"],
+): Promise<void> {
+  if (!userId) {
+    return;
   }
 
-  console.log(`Subscription created for user ${lemonSqueezyId}`);
-}
-
-// NOTE: LemonSqueezy's 'subscription_updated' event is sent as a catch-all and fires even after 'subscription_created' & 'order_created'.
-async function handleSubscriptionUpdated(
-  data: SubscriptionData,
-  userId: string,
-  prismaUserDelegate: PrismaClient["user"],
-) {
-  const { customer_id, status, variant_id } = data.attributes;
-  const lemonSqueezyId = customer_id.toString();
-
-  const planId = getPlanIdByVariantId(variant_id.toString());
-
-  // We ignore other statuses like 'paused' and 'unpaid' for now, because we block user usage if their status is NOT active.
-  // Note that a status changes to 'past_due' on a failed payment retry, then after 4 unsuccesful payment retries status
-  // becomes 'unpaid' and finally 'expired' (i.e. 'deleted').
-  // NOTE: ability to pause or trial a subscription is something that has to be additionally configured in the lemon squeezy dashboard.
-  // If you do enable these features, make sure to handle these statuses here.
-  if (status === "past_due" || status === "active") {
-    await updateUserLemonSqueezyPaymentDetails(
-      {
-        lemonSqueezyId,
-        userId,
-        subscriptionPlan: planId,
-        subscriptionStatus: status as SubscriptionStatus,
-        ...(status === "active" && { datePaid: new Date() }),
-      },
-      prismaUserDelegate,
-    );
-    console.log(`Subscription updated for user ${lemonSqueezyId}`);
-  }
-}
-
-async function handleSubscriptionCancelled(
-  data: SubscriptionData,
-  userId: string,
-  prismaUserDelegate: PrismaClient["user"],
-) {
-  const { customer_id } = data.attributes;
-  const lemonSqueezyId = customer_id.toString();
-
-  await updateUserLemonSqueezyPaymentDetails(
-    {
-      lemonSqueezyId,
-      userId,
-      // cancel_at_period_end is the Stripe equivalent of LemonSqueezy's cancelled
-      subscriptionStatus: "cancel_at_period_end" as SubscriptionStatus,
-    },
-    prismaUserDelegate,
+  await updateUserPaymentProcessorUserId(
+    { userId, paymentProcessorUserId: customerId },
+    userDelegate,
   );
-
-  console.log(`Subscription cancelled for user ${lemonSqueezyId}`);
-}
-
-async function handleSubscriptionExpired(
-  data: SubscriptionData,
-  userId: string,
-  prismaUserDelegate: PrismaClient["user"],
-) {
-  const { customer_id } = data.attributes;
-  const lemonSqueezyId = customer_id.toString();
-
-  await updateUserLemonSqueezyPaymentDetails(
-    {
-      lemonSqueezyId,
-      userId,
-      // deleted is the Stripe equivalent of LemonSqueezy's expired
-      subscriptionStatus: SubscriptionStatus.Deleted,
-    },
-    prismaUserDelegate,
-  );
-
-  console.log(`Subscription expired for user ${lemonSqueezyId}`);
-}
-
-async function fetchUserCustomerPortalUrl({
-  lemonSqueezyId,
-}: {
-  lemonSqueezyId: string;
-}): Promise<string> {
-  const { data: lemonSqueezyCustomer, error } =
-    await getCustomer(lemonSqueezyId);
-  if (error) {
-    throw new Error(
-      `Error fetching customer portal URL for user lemonsqueezy id ${lemonSqueezyId}: ${error}`,
-    );
-  }
-  const customerPortalUrl =
-    lemonSqueezyCustomer.data.attributes.urls.customer_portal;
-  if (!customerPortalUrl) {
-    throw new Error(
-      `No customer portal URL found for user lemonsqueezy id ${lemonSqueezyId}`,
-    );
-  }
-  return customerPortalUrl;
-}
-
-function getPlanIdByVariantId(variantId: string): PaymentPlanId {
-  const planId = Object.values(PaymentPlanId).find(
-    (planId) => getPaymentProcessorPlanId(paymentPlans[planId]) === variantId,
-  );
-  if (!planId) {
-    throw new Error(`No plan with LemonSqueezy variant id ${variantId}`);
-  }
-  return planId;
 }

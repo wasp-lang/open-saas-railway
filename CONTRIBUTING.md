@@ -47,6 +47,8 @@ Run the migrations to generate the `package-lock.json` and `migrations` dir:
 ```bash
 cd app/
 cp .env.server.example .env.server
+cp .env.client.example .env.client
+wasp install
 wasp db migrate-dev --name "init"
 ```
 
@@ -56,7 +58,7 @@ Start the app:
 
 ```bash
 # Make sure the databae is still running from the previous step.
-wasp start
+wasp dev
 ```
 
 ## Dockerfiles
@@ -64,8 +66,8 @@ wasp start
 Bump the version of Wasp in the `./railway` Dockerfiles:
 
 ```diff
--RUN npm i -g @wasp.sh/wasp-cli@old
-+RUN npm i -g @wasp.sh/wasp-cli@new
+-RUN npm i -g @wasp/cli@old
++RUN npm i -g @wasp/cli@new
 ```
 
 Test the custom Docker files in `./railway` and update them if needed:
