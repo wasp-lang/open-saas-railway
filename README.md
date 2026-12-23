@@ -51,7 +51,7 @@ Now you can start building your SaaS app locally. When you push a new commit to 
 
 1️⃣ Install the Wasp CLI:
 ```bash
-npm i -g @wasp.sh/wasp-cli@latest
+npm i -g @wasp/cli@latest
 ```
 Read the [Installation Instructions](https://docs.opensaas.sh/start/getting-started/#install-wasp) for more details (prerequisites, installing on Windows).
 

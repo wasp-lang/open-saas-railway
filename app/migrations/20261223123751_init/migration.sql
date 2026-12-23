@@ -6,9 +6,10 @@ CREATE TABLE "User" (
     "username" TEXT,
     "isAdmin" BOOLEAN NOT NULL DEFAULT false,
     "paymentProcessorUserId" TEXT,
-    "lemonSqueezyCustomerPortalUrl" TEXT,
     "subscriptionStatus" TEXT,
     "subscriptionPlan" TEXT,
+    "currentPeriodEnd" TIMESTAMP(3),
+    "cancelAtPeriodEnd" BOOLEAN NOT NULL DEFAULT false,
     "datePaid" TIMESTAMP(3),
     "credits" INTEGER NOT NULL DEFAULT 3,
 

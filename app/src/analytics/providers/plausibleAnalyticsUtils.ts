@@ -23,8 +23,10 @@ type PageViewSourcesResult = {
 };
 
 export async function getDailyPageViews() {
-  const totalViews = await getTotalPageViews();
-  const prevDayViewsChangePercent = await getPrevDayViewsChangePercent();
+  const [totalViews, prevDayViewsChangePercent] = await Promise.all([
+    getTotalPageViews(),
+    getPrevDayViewsChangePercent(),
+  ]);
 
   return {
     totalViews,
@@ -61,18 +63,12 @@ async function getPrevDayViewsChangePercent() {
     .split("T")[0];
 
   // Fetch page views for yesterday and the day before yesterday
-  const pageViewsYesterday = await getPageviewsForDate(yesterday);
-  const pageViewsDayBeforeYesterday =
-    await getPageviewsForDate(dayBeforeYesterday);
+  const [pageViewsYesterday, pageViewsDayBeforeYesterday] = await Promise.all([
+    getPageviewsForDate(yesterday),
+    getPageviewsForDate(dayBeforeYesterday),
+  ]);
 
-  console.table({
-    pageViewsYesterday,
-    pageViewsDayBeforeYesterday,
-    typeY: typeof pageViewsYesterday,
-    typeDBY: typeof pageViewsDayBeforeYesterday,
-  });
-
-  if (pageViewsYesterday === 0 || pageViewsDayBeforeYesterday === 0) {
+  if (pageViewsDayBeforeYesterday === 0) {
     return "0";
   }
   const change =

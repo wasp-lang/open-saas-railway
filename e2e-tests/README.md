@@ -16,15 +16,9 @@ Next, Install the test dependencies:
 cd e2e-tests && npm install
 ```
 
-Start your Wasp DB and leave it running:
-
-```shell
-cd ../app && wasp db start
-```
-
 ### Skipping Email Verification in e2e Tests
 
-Open another terminal and start the Wasp app with the environment variable set to skip email verification in development mode:
+Open another terminal and start the Wasp app (it starts the database for you) with the environment variable set to skip email verification in development mode:
 
 > [!IMPORTANT]  
 > When using the email auth method, a verification link is typically sent when a user registers. If you're using the default Dummy provider, this link is logged in the console.
@@ -32,10 +26,10 @@ Open another terminal and start the Wasp app with the environment variable set t
 > **However, during e2e tests, this manual step will cause the tests to hang and fail** because the link is never clicked. To prevent this, set the following environment variable when starting your app:
 
 ```bash
-cd app && SKIP_EMAIL_VERIFICATION_IN_DEV=true wasp start --client-port 3000 --server-port 3001
+cd app && SKIP_EMAIL_VERIFICATION_IN_DEV=true wasp dev --client-port 3000 --server-port 3001
 ```
 
-The tests expect the app on ports `3000` and `3001`. We pin them because otherwise `wasp start` moves the app to other free ports when these are taken.
+The tests expect the app on ports `3000` and `3001`. We pin them because otherwise `wasp dev` moves the app to other free ports when these are taken.
 
 #### What this step will do:
 
