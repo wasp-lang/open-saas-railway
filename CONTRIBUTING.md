@@ -47,6 +47,7 @@ Run the migrations to generate the `package-lock.json` and `migrations` dir:
 ```bash
 cd app/
 cp .env.server.example .env.server
+cp .env.client.example .env.client
 wasp install
 wasp db migrate-dev --name "init"
 ```
