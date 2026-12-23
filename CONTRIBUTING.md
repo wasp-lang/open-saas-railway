@@ -35,14 +35,7 @@ MAILGUN_DOMAIN=your-mailgun-domain
 
 ## Re-add the initial migration
 
-Start the database (in a separate terminal window):
-
-```bash
-cd app/
-wasp db start
-```
-
-Run the migrations to generate the `package-lock.json` and `migrations` dir:
+Run the migrations to generate the `package-lock.json` and `migrations` dir. Wasp starts the database for you, so make sure Docker is running:
 
 ```bash
 cd app/
@@ -57,7 +50,7 @@ wasp db migrate-dev --name "init"
 Start the app:
 
 ```bash
-# Make sure the databae is still running from the previous step.
+cd app/
 wasp dev
 ```
 
