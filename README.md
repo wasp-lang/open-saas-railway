@@ -55,7 +55,7 @@ npm i -g @wasp/cli@latest
 ```
 Read the [Installation Instructions](https://docs.opensaas.sh/start/getting-started/#install-wasp) for more details (prerequisites, installing on Windows).
 
-2️⃣ Start the app by reading the [Getting Started Docs](https://docs.opensaas.sh/start/getting-started/#start-your-db).
+2️⃣ Start the app by reading the [Getting Started Docs](https://docs.opensaas.sh/start/getting-started/#set-up-your-database).
 
 3️⃣ Although the app will run, you'll need to set up the integrations to get all its functionality. The [Open SaaS Docs](https://docs.opensaas.sh) contain detailed guides on setting up:
 - Auth,
